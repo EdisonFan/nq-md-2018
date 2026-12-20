@@ -125,6 +125,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0   # 需要完整历史, push 冲突时才能 rebase
+          # 必须 false: 默认会把 GITHUB_TOKEN 写进 git config 的 extraheader,
+          # 它的优先级高于 remote URL 里的 PAT, 导致 push 仍被判定为 GITHUB_TOKEN 推送 -> 不触发下一轮
+          persist-credentials: false
 
       - uses: actions/download-artifact@v4
         with:
@@ -152,6 +155,7 @@ jobs:
           set -e
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --unset-all http.https://github.com/.extraheader || true
           if [ -n "$PUSH_TOKEN" ]; then
             git remote set-url origin "https://x-access-token:${PUSH_TOKEN}@github.com/${{ github.repository }}.git"
           fi
