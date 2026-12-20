@@ -35,10 +35,14 @@ jobs:
         name: 生成待处理code列表
         run: |
           N="${{ inputs.count }}"
-          [ -z "$N" ] && N=5
+          if [ -z "$N" ]; then
+            # push触发(无inputs): 跑 pending.txt 全部, 上限500防单次过载
+            N=$(grep -cve '^[[:space:]]*$' pending.txt)
+            [ "$N" -gt 500 ] && N=500
+          fi
           JSON=$(head -n "$N" pending.txt | python3 -c "import sys,json;print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))")
           echo "codes=$JSON" >> "$GITHUB_OUTPUT"
-          echo "本批待处理: $JSON"
+          echo "本批待处理 ($N 个): $JSON"
 
   # 每个code一个job, 并行执行
   convert:
