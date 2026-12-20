@@ -35,17 +35,17 @@ def load_state():
     return latest
 
 
-def scan_drive(q, fid, label):
-    """扫描网盘目录, 返回 {code: filename}"""
+def scan_drive(q, fid, label, ext='.md'):
+    """扫描网盘目录, 返回 {code: filename} (按扩展名过滤)"""
     t = time.time()
     out = {}
     for f in q.list_all(fid, size=100):
         fn = f.get('filename') or ''
-        if fn.endswith('.md') and not fn.startswith('('):
+        if fn.endswith(ext) and not fn.startswith('('):
             code = fn.split('_')[0]
             if code:
                 out[code] = fn
-    print(f'[{label}] 网盘扫描到 {len(out)} 个已完成 code ({time.time()-t:.1f}s)')
+    print(f'[{label}] 网盘扫描到 {len(out)} 个 {ext} 文件对应的 code ({time.time()-t:.1f}s)')
     return out
 
 
@@ -62,8 +62,8 @@ def main():
 
     if args.scan:
         q = quark_rest.QuarkRest()
-        drive_md = scan_drive(q, MD_FID, 'MD')
-        drive_pdf = scan_drive(q, PDF_FID, 'PDF')
+        drive_md = scan_drive(q, MD_FID, 'MD', '.md')
+        drive_pdf = scan_drive(q, PDF_FID, 'PDF', '.pdf')
         # 补记: 网盘有 MD 但 state 里没有终态的
         add = []
         for code, fn in drive_md.items():
