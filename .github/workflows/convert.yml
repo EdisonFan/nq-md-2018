@@ -90,6 +90,8 @@ jobs:
           pip install -r requirements.txt
 
       - name: 预检网络 (官网)
+        # 预检失败不阻断: 官网偶发抖动不应让本 code 整个被跳过(会导致丢数据)
+        continue-on-error: true
         run: python3 precheck.py
 
       - name: 下载+转换+清洗
@@ -121,6 +123,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # 需要完整历史, push 冲突时才能 rebase
 
       - uses: actions/download-artifact@v4
         with:
@@ -134,20 +138,34 @@ jobs:
         run: python3 summarize.py "out/manifest_${{ github.run_number }}.jsonl"
 
       - name: 推进待处理队列
-        run: python3 advance_queue.py "${{ needs.pick.outputs.n }}"
+        run: |
+          echo '${{ needs.pick.outputs.codes }}' > batch_codes.json
+          python3 advance_queue.py "${{ needs.pick.outputs.n }}" \
+            "out/manifest_${{ github.run_number }}.jsonl" batch_codes.json
 
       - name: 提交回仓库沉淀
+        env:
+          # 用 PAT 而不是默认 GITHUB_TOKEN 推送: GITHUB_TOKEN 触发的 push 不会再触发新一轮 workflow,
+          # 链路会断在这里。PAT 推送则会正常触发下一轮, 形成自持链路。
+          PUSH_TOKEN: ${{ secrets.PUSH_TOKEN }}
         run: |
           set -e
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -n "$PUSH_TOKEN" ]; then
+            git remote set-url origin "https://x-access-token:${PUSH_TOKEN}@github.com/${{ github.repository }}.git"
+          fi
           git add out/ pending.txt
           if git diff --cached --quiet; then
             echo "无新增产物, 跳过提交"
           else
             git commit -m "chore: 沉淀 run ${{ github.run_number }} 的 MD 产物"
-            for i in 1 2 3; do
-              if git push; then echo "已提交到仓库 (out/ + pending.txt)"; break; fi
-              echo "push 失败, 重试 $i"; git pull --rebase origin main || true; sleep 5
+            for i in 1 2 3 4 5; do
+              if git push origin HEAD:main; then
+                echo "已提交到仓库 (out/ + pending.txt)"; break
+              fi
+              echo "push 失败, rebase 后重试 $i"
+              git pull --rebase origin main || true
+              sleep 5
             done
           fi
