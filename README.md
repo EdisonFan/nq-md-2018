@@ -16,17 +16,30 @@
 
 ```
 ┌─ GitHub Actions (纯计算, 24×7) ───────────────────────────┐
-│  pick: 读 pending.txt → 取 N 个 code                        │
-│  convert: matrix 每个 code 一个 job                          │
+│  pick: 读 pending.txt → 取 N 个 code (N ≤ 200)              │
+│  convert: matrix 每个 code 一个 job (max-parallel 20)       │
 │           查官网 → 下载 PDF → GNN 转 MD → 清洗 → 写清单     │
-│  collect: 合并各 job 产物 → 打包 zip + manifest → commit 回仓库 │
+│  collect: 合并各 job 产物 → 打包 zip + manifest              │
+│           → 推进 pending.txt → commit 回仓库                │
 └─────────────────────────────────────────────────────────────┘
                     ▲ push pending.txt          │ commit out/
                     │                           ▼
 ┌─ 沙箱 (轻量) ─────────────┐        仓库 out/ 目录 (永久沉淀)
-│ 维护 pending.txt / 补传网盘 │        md_<run>.zip + manifest_<run>.jsonl
+│ 复用仓库 MD / 补传网盘     │        md_<run>.zip + manifest_<run>.jsonl
 └───────────────────────────┘
 ```
+
+### 自持链路
+
+`collect` 阶段消费掉本批 `pending.txt` 头部 N 个 code 后提交，`push` 事件自动触发下一轮，
+**不需要人工再点 workflow**。队列清空时 `pick` 输出 `has_work=false`，整条链路自动停下。
+
+### 两个必须记住的硬约束
+
+| 约束 | 原因 | 表现 |
+|---|---|---|
+| 单轮 matrix **≤ 200** | GitHub 单次 run 的 matrix job 上限 256，超了**整轮不执行**（`convert` job 直接不创建） | 曾用 500 触发，run 直接 failure、0 转换 |
+| 归档 artifact 步骤 `if: always()` | 失败 job 也会写 `result_*.json`，不 always 会丢失败码，队列推进后**永久丢数据** | — |
 
 ## 快速开始
 
@@ -35,10 +48,10 @@
 python3 convert_one.py 836012
 
 # 触发 Actions
-gh workflow run convert.yml -f count=20 -f upload_drive=false
+gh workflow run convert.yml -f count=200 -f upload_drive=false
 ```
 
-`count` 控制本次处理数量，按 `pending.txt` 头部顺序取。
+`count` 控制本次处理数量（上限 200），按 `pending.txt` 头部顺序取。
 
 ## 核心脚本
 
@@ -47,10 +60,11 @@ gh workflow run convert.yml -f count=20 -f upload_drive=false
 | `convert_one.py` | 单公司流程：官网查年报 → 下载 PDF → GNN 转 MD → 清洗 → 写清单 |
 | `quark_rest.py` | 夸克网盘开放 API 的纯 HTTP 客户端（签名 `sha256(METHOD&path&tm&signKey)`），无 node 依赖 |
 | `pack_out.py` | 合并各 job 产物 → MD 打包 zip + manifest.jsonl |
+| `advance_queue.py` | 推进队列：消费 pending.txt 头部 N 个，剩余写回（由 collect 调用） |
 | `summarize.py` | 汇总 manifest 状态分布，列出需重试的 code |
 | `sync_queue.py` | 沙箱侧闭环同步器：以**网盘实际产出**为准补记 state、重算 pending 队列 |
 | `precheck.py` | 联网预检：确认 runner 能访问官网 |
-| `pending.txt` | 待处理 company_cd 队列，一行一个 |
+| `pending.txt` | 待处理 company_cd 队列，一行一个（**由 collect 自动推进**，沙箱侧只读） |
 
 ## 状态语义（重要）
 
@@ -94,4 +108,8 @@ gh workflow run convert.yml -f count=20 -f upload_drive=false
 | 本沙箱（4 worker 满载） | 5 核 | ~96 s |
 | GitHub runner（独占 2 核） | 2 核 | ~28–56 s |
 
+沙箱侧已改为**优先复用仓库里的 MD**（`repo_md_get`），命中即跳过本地转换，
+沙箱退化成「下载 PDF + 上传网盘」的快通道（~10 s/份），与 Actions 形成互补。
+
 GitHub Actions 免费账户配额：私有仓库 2000 分钟/月，公开仓库不限。
+本仓库已改为 **public**（2026-12-20），配额限制解除。

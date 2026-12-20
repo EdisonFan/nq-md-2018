@@ -3,13 +3,15 @@ name: 2018年报结构化转换 (GNN版式)
 # 设计原则: 稳定性优先
 #   - Actions 只做 CPU 密集的转换, 不依赖网盘 (网盘并发上传会限流, 实测20并发约25%失败)
 #   - 产出统一打包后 commit 回本仓库沉淀 (out/ 目录), 网盘补传由沙箱侧低并发完成
+#   - 单轮 matrix 上限 200 (GitHub 单次 run 的 matrix job 上限 256, 超过会导致整轮不执行)
+#   - collect 阶段推进 pending.txt 并 push, push 事件自动触发下一轮 -> 自持链路
 on:
   workflow_dispatch:
     inputs:
       count:
-        description: '本次处理数量 (从 pending.txt 头部取, 按 code 顺序)'
+        description: '本次处理数量 (从 pending.txt 头部取, 按 code 顺序, 上限200)'
         required: true
-        default: '20'
+        default: '200'
       upload_drive:
         description: '是否同时上传网盘 (默认关闭; 开启会降低稳定性)'
         required: false
@@ -30,27 +32,44 @@ jobs:
   # 读取待处理清单
   pick:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       codes: ${{ steps.pick.outputs.codes }}
+      n: ${{ steps.pick.outputs.n }}
+      has_work: ${{ steps.pick.outputs.has_work }}
     steps:
       - uses: actions/checkout@v4
       - id: pick
         name: 生成待处理code列表
         run: |
+          MAX=200
           N="${{ inputs.count }}"
           if [ -z "$N" ]; then
-            # push触发(无inputs): 跑 pending.txt 全部, 上限500防单次过载
+            # push触发(无inputs): 跑 pending.txt 全部, 上限200防单次过载
             N=$(grep -cve '^[[:space:]]*$' pending.txt)
-            [ "$N" -gt 500 ] && N=500
+          fi
+          [ "$N" -gt "$MAX" ] && N=$MAX
+          TOTAL=$(grep -cve '^[[:space:]]*$' pending.txt)
+          if [ "$N" -gt "$TOTAL" ]; then N=$TOTAL; fi
+          if [ "$N" -le 0 ]; then
+            echo "codes=[]" >> "$GITHUB_OUTPUT"
+            echo "n=0" >> "$GITHUB_OUTPUT"
+            echo "has_work=false" >> "$GITHUB_OUTPUT"
+            echo "队列已空, 本轮无需转换"
+            exit 0
           fi
           JSON=$(head -n "$N" pending.txt | python3 -c "import sys,json;print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))")
           echo "codes=$JSON" >> "$GITHUB_OUTPUT"
-          echo "本批待处理 ($N 个): $JSON"
+          echo "n=$N" >> "$GITHUB_OUTPUT"
+          echo "has_work=true" >> "$GITHUB_OUTPUT"
+          echo "本批待处理 ($N / 队列 $TOTAL): $JSON"
 
   # 每个code一个job, 并行执行
   convert:
     needs: pick
+    if: needs.pick.outputs.has_work == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       max-parallel: 20
@@ -91,12 +110,15 @@ jobs:
             work/result_*.json
           retention-days: 30
           if-no-files-found: ignore
+        # 必须 always(): 失败job也会写出 result_*.json, 否则失败码不会进清单, 队列推进后会丢失
+        if: always()
 
-  # 合并各job产物 -> 打包 -> commit 回仓库沉淀
+  # 合并各job产物 -> 打包 -> 推进队列 -> commit 回仓库沉淀
   collect:
-    needs: convert
-    if: always()
+    needs: [pick, convert]
+    if: always() && needs.pick.outputs.has_work == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -108,19 +130,24 @@ jobs:
       - name: 合并打包
         run: python3 pack_out.py parts out "${{ github.run_number }}"
 
+      - name: 汇总结果
+        run: python3 summarize.py "out/manifest_${{ github.run_number }}.jsonl"
+
+      - name: 推进待处理队列
+        run: python3 advance_queue.py "${{ needs.pick.outputs.n }}"
+
       - name: 提交回仓库沉淀
         run: |
           set -e
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add out/
+          git add out/ pending.txt
           if git diff --cached --quiet; then
             echo "无新增产物, 跳过提交"
           else
             git commit -m "chore: 沉淀 run ${{ github.run_number }} 的 MD 产物"
-            git push
-            echo "已提交到仓库 out/ 目录"
+            for i in 1 2 3; do
+              if git push; then echo "已提交到仓库 (out/ + pending.txt)"; break; fi
+              echo "push 失败, 重试 $i"; git pull --rebase origin main || true; sleep 5
+            done
           fi
-
-      - name: 汇总结果
-        run: python3 summarize.py "out/manifest_${{ github.run_number }}.jsonl"
