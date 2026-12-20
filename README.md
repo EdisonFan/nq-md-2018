@@ -34,7 +34,16 @@
 `collect` 阶段消费掉本批 `pending.txt` 头部 N 个 code 后提交，`push` 事件自动触发下一轮，
 **不需要人工再点 workflow**。队列清空时 `pick` 输出 `has_work=false`，整条链路自动停下。
 
-### 两个必须记住的硬约束
+### 让 push 真的能触发下一轮（两个必须踩过的坑）
+
+| 坑 | 现象 | 解法 |
+|---|---|---|
+| 用默认 `GITHUB_TOKEN` 推送 | push 成功但**不会触发新一轮 workflow**（GitHub 规则：GITHUB_TOKEN 触发的事件不新建 run） | 用 PAT 存进 secret `PUSH_TOKEN`，推送时换成 PAT |
+| `actions/checkout` 的 `persist-credentials` | 它把 `GITHUB_TOKEN` 写进 `http.https://github.com/.extraheader`，**优先级高于 remote URL 里的 PAT**，push 实际还是 GITHUB_TOKEN | `persist-credentials: false` + 推送前 `git config --unset-all http.https://github.com/.extraheader` |
+
+沙箱侧另有 `gh_chain_watch.py` 看门狗兜底：队列非空且长时间无活跃运行时，重新 dispatch 一轮。
+
+### 三个必须记住的硬约束
 
 | 约束 | 原因 | 表现 |
 |---|---|---|
