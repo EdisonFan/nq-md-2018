@@ -46,7 +46,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      max-parallel: 5          # 官网有WAF, 控制并发
+      max-parallel: 20         # 官网有WAF, 实测20并发下重试机制可兜住
       matrix:
         code: ${{ fromJSON(needs.pick.outputs.codes) }}
     steps:
