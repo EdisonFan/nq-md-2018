@@ -116,8 +116,9 @@ class QuarkRest:
         return self.call('GET', '/open/v1/user/info')
 
     # ---- 上传 ----
-    def upload(self, local_path, parent_fid, filename=None, fmt='text/plain'):
-        """完整上传: upload_pre -> PUT 到 OSS -> upload_finish。返回 finish 响应。"""
+    def upload(self, local_path, parent_fid, filename=None, fmt='text/plain', attempts=3):
+        """完整上传: upload_pre -> PUT 到 OSS -> upload_finish。返回 finish 响应。
+        并发上传时服务端可能限流返回 status=0 但 data 为空, 故做重试与字段校验。"""
         filename = filename or os.path.basename(local_path)
         data = open(local_path, 'rb').read()
         sha1 = hashlib.sha1(data).hexdigest()
@@ -131,25 +132,42 @@ class QuarkRest:
             'hash_update': False, 'device_id': self.device_id,
             'device_name': 'WorkBuddy',
         }
-        pre = self.call('POST', '/open/v1/file/upload_pre', body)
-        if pre.get('status') != 0:
-            raise RuntimeError(f'upload_pre failed: {pre}')
-        d = pre['data']
-        # 上传分片到 OSS
-        for u in d.get('upload_urls') or []:
-            h = dict(d.get('common_headers') or {})
-            si = u.get('signature_info') or {}
-            if si.get('signature'):
-                h['Authorization'] = si['signature']
-            if si.get('auth_type') == 'header' and si.get('header'):
-                h.update(si['header'])
-            put = self.sess.put(u['upload_url'], data=data, headers=h,
-                                timeout=max(self.timeout, 300))
-            put.raise_for_status()
-        # 确认完成
-        fin = self.call('POST', '/open/v1/file/upload_finish',
-                        {'task_id': d['task_id']})
-        return fin
+        last_err = None
+        for attempt in range(attempts):
+            pre = self.call('POST', '/open/v1/file/upload_pre', body)
+            if pre.get('status') != 0:
+                last_err = f'upload_pre status={pre.get("status")} {str(pre.get("error_info"))[:120]}'
+                time.sleep(2 * (attempt + 1))
+                continue
+            d = pre.get('data') or {}
+            if not d.get('task_id'):
+                last_err = f'upload_pre 无 task_id: {str(d)[:160]}'
+                time.sleep(2 * (attempt + 1))
+                continue
+            # 上传分片到 OSS
+            try:
+                for u in d.get('upload_urls') or []:
+                    h = dict(d.get('common_headers') or {})
+                    si = u.get('signature_info') or {}
+                    if si.get('signature'):
+                        h['Authorization'] = si['signature']
+                    if si.get('auth_type') == 'header' and si.get('header'):
+                        h.update(si['header'])
+                    put = self.sess.put(u['upload_url'], data=data, headers=h,
+                                        timeout=max(self.timeout, 300))
+                    put.raise_for_status()
+            except Exception as e:
+                last_err = f'OSS PUT 失败: {type(e).__name__}: {str(e)[:120]}'
+                time.sleep(2 * (attempt + 1))
+                continue
+            # 确认完成
+            fin = self.call('POST', '/open/v1/file/upload_finish',
+                            {'task_id': d['task_id']})
+            if fin.get('status') == 0 and (fin.get('data') or {}).get('finish'):
+                return fin
+            last_err = f'upload_finish 未完成: {str(fin)[:160]}'
+            time.sleep(2 * (attempt + 1))
+        raise RuntimeError(f'上传失败(重试{attempts}次): {last_err}')
 
 
 if __name__ == '__main__':

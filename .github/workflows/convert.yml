@@ -1,23 +1,26 @@
 name: 2018年报结构化转换 (GNN版式)
 
+# 设计原则: 稳定性优先
+#   - Actions 只做 CPU 密集的转换, 不依赖网盘 (网盘并发上传会限流, 实测20并发约25%失败)
+#   - 产出统一打包后 commit 回本仓库沉淀 (out/ 目录), 网盘补传由沙箱侧低并发完成
 on:
   workflow_dispatch:
     inputs:
       count:
         description: '本次处理数量 (从 pending.txt 头部取, 按 code 顺序)'
         required: true
-        default: '5'
-      upload:
-        description: '是否上传到网盘 (true/false), 留空等同 true'
+        default: '20'
+      upload_drive:
+        description: '是否同时上传网盘 (默认关闭; 开启会降低稳定性)'
         required: false
-        default: 'true'
+        default: 'false'
   push:
     branches: [main]
     paths:
       - 'pending.txt'
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: nq-md-2018
@@ -50,7 +53,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      max-parallel: 20         # 官网有WAF, 实测20并发下重试机制可兜住
+      max-parallel: 20
       matrix:
         code: ${{ fromJSON(needs.pick.outputs.codes) }}
     steps:
@@ -66,31 +69,58 @@ jobs:
         run: |
           pip install --upgrade pip
           pip install -r requirements.txt
-          python3 -c "import pymupdf4llm, sys; print('pymupdf4llm', pymupdf4llm.__doc__ or 'ok')"
 
-      - name: 预检网络 (官网/网盘)
-        env:
-          QUARK_ACCESS_TOKEN: ${{ secrets.QUARK_ACCESS_TOKEN }}
+      - name: 预检网络 (官网)
         run: python3 precheck.py
 
-      - name: 下载+转换+清洗+上传
+      - name: 下载+转换+清洗
         env:
           QUARK_ACCESS_TOKEN: ${{ secrets.QUARK_ACCESS_TOKEN }}
           QUARK_DEVICE_ID: ${{ secrets.QUARK_DEVICE_ID }}
           MD_FID: ${{ secrets.MD_FID }}
           PDF_FID: ${{ secrets.PDF_FID }}
-          DO_UPLOAD: ${{ inputs.upload }}
-        run: |
-          if [ "$DO_UPLOAD" = "false" ] || [ "$DO_UPLOAD" = "0" ] || [ "$DO_UPLOAD" = "no" ]; then
-            python3 convert_one.py "${{ matrix.code }}" --no-upload
-          else
-            python3 convert_one.py "${{ matrix.code }}"
-          fi
+          UPLOAD_DRIVE: ${{ inputs.upload_drive }}
+        run: python3 convert_one.py "${{ matrix.code }}" --workdir work
 
-      - name: 归档本次产物
+      - name: 归档本job产物
         uses: actions/upload-artifact@v4
         with:
-          name: md-${{ matrix.code }}
-          path: work/*.md
+          name: part-${{ matrix.code }}
+          path: |
+            work/*.md
+            work/result_*.json
           retention-days: 30
           if-no-files-found: ignore
+
+  # 合并各job产物 -> 打包 -> commit 回仓库沉淀
+  collect:
+    needs: convert
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: parts
+          pattern: part-*
+
+      - name: 合并打包
+        run: python3 pack_out.py parts out "${{ github.run_number }}"
+
+      - name: 提交回仓库沉淀
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add out/
+          if git diff --cached --quiet; then
+            echo "无新增产物, 跳过提交"
+          else
+            git commit -m "chore: 沉淀 run ${{ github.run_number }} 的 MD 产物"
+            git push
+            echo "已提交到仓库 out/ 目录"
+          fi
+
+      - name: 汇总结果
+        run: python3 summarize.py "out/manifest_${{ github.run_number }}.jsonl"

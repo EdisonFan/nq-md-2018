@@ -62,6 +62,9 @@ def newsession():
 
 
 def query_annual(s, code):
+    """查某公司的年报。返回 (info, reason)。
+    reason: None=命中; 'NOMATCH'=官网正常返回但无该年报; 'ERR'=请求/解析异常(可重试)
+    >>> 关键: 必须区分 '确实没有' 与 '查失败', 否则并发限流会被误判成终态缺失。"""
     data = [('callback', 'cb'), ('startTime', ''), ('endTime', ''), ('page', '0'),
             ('companyCd', code), ('keyword', KW), ('siteId', '1'),
             ('sortfield', 'publishDate'), ('sorttype', 'asc'), ('keyword1', ''),
@@ -69,34 +72,48 @@ def query_annual(s, code):
             ('newThreeArray[]', '1'), ('newThreeArray[]', '2')]
     try:
         r = s.post(API, data=data, headers=H, timeout=20)
-        txt = r.text.strip()
-        if '(' not in txt:
-            return None
+    except Exception:
+        return None, 'ERR'
+    if r.status_code != 200:
+        return None, 'ERR'
+    txt = r.text.strip()
+    if '(' not in txt:
+        return None, 'ERR'
+    try:
         j = json.loads(txt[txt.find('(') + 1:txt.rfind(')')])
         lst = j[0]['listInfo']['content']
-        annual = [x for x in lst
-                  if KW in (x.get('disclosureTitle') or '')
-                  and '摘要' not in x['disclosureTitle']
-                  and '英文' not in x['disclosureTitle']
-                  and x.get('destFilePath')]
-        if not annual:
-            return None
-        annual.sort(key=lambda x: x.get('publishDate') or '9999')
-        return annual[0]
     except Exception:
-        return None
+        return None, 'ERR'
+    annual = [x for x in lst
+              if KW in (x.get('disclosureTitle') or '')
+              and '摘要' not in x['disclosureTitle']
+              and '英文' not in x['disclosureTitle']
+              and x.get('destFilePath')]
+    if not annual:
+        return None, 'NOMATCH'
+    annual.sort(key=lambda x: x.get('publishDate') or '9999')
+    return annual[0], None
 
 
-def query_annual_retry(code, attempts=6):
-    """官网有WAF, GitHub海外IP偶发403 —— 换session重试。"""
+def resolve_annual(code, attempts=6, nomatch_needed=3):
+    """带重试地解析年报。返回 (info, status)。
+    status: 'OK' / 'NOMATCH'(官网确无, 终态) / 'ERR_QUERY'(查询异常, 非终态待重试)
+    连续 nomatch_needed 次确认 'NOMATCH' 才判定官网确实没有 —— 避免并发限流被误判。"""
+    nm_streak = 0
     for i in range(attempts):
         s = newsession()
-        info = query_annual(s, code)
+        info, reason = query_annual(s, code)
         if info:
-            return info
-        log(f'  查询第 {i+1}/{attempts} 次未命中, 换session重试')
+            return info, 'OK'
+        if reason == 'NOMATCH':
+            nm_streak += 1
+            if nm_streak >= nomatch_needed:
+                return None, 'NOMATCH'
+        else:
+            nm_streak = 0
+        log(f'  查询第 {i+1}/{attempts} 次: {reason}')
         time.sleep(1.5 * (i + 1))
-    return None
+    return None, 'ERR_QUERY'
 
 
 def make_filename(code, info):
@@ -130,31 +147,55 @@ def download_pdf(info, out_path, attempts=6):
 
 
 def upload_to_quark(local_path, parent_fid, fmt):
+    """上传单个文件。失败不抛异常, 返回 (ok, 详情) 由调用方决定成败。
+    注: 网盘上传在并发下会被限流(实测20并发约25%失败率), 因此默认不启用,
+    产出统一沉淀到 GitHub 仓库, 网盘补传由沙箱侧低并发完成。"""
     from quark_rest import QuarkRest
-    q = QuarkRest()
-    r = q.upload(local_path, parent_fid,
-                 filename=os.path.basename(local_path), fmt=fmt)
-    ok = r.get('status') == 0 and (r.get('data') or {}).get('finish')
-    return ok, r
+    try:
+        q = QuarkRest()
+        r = q.upload(local_path, parent_fid,
+                     filename=os.path.basename(local_path), fmt=fmt)
+        ok = r.get('status') == 0 and (r.get('data') or {}).get('finish')
+        return ok, r
+    except Exception as e:
+        log(f'  上传异常: {type(e).__name__}: {str(e)[:180]}')
+        return False, {'error': f'{type(e).__name__}: {str(e)[:180]}'}
+
+
+def write_manifest(workdir, code, status, filename='', detail=''):
+    """写单条结果清单, 由 collect job 合并成 manifest.jsonl 提交回仓库。"""
+    import json as _json
+    p = os.path.join(workdir, f'result_{code}.json')
+    with open(p, 'w', encoding='utf-8') as f:
+        _json.dump({'code': code, 'status': status, 'file': filename,
+                    'detail': detail}, f, ensure_ascii=False)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('code')
     ap.add_argument('--workdir', default='./work')
-    ap.add_argument('--no-upload', action='store_true')
+    ap.add_argument('--upload-drive', action='store_true',
+                    help='同时上传到网盘 (默认关闭: 网盘并发限流不稳定, 产出默认沉淀仓库)')
     args = ap.parse_args()
     code = args.code.strip()
     os.makedirs(args.workdir, exist_ok=True)
 
+    # 网盘上传: 默认关闭。产出统一沉淀到 GitHub 仓库, 网盘补传由沙箱侧低并发完成。
+    want_drive = args.upload_drive or \
+        os.environ.get('UPLOAD_DRIVE', '').strip().lower() in ('1', 'true', 'yes')
+
     t_all = time.time()
     log(f'=== 处理 {code} ===')
 
-    info = query_annual_retry(code)
+    info, qstatus = resolve_annual(code)
     if not info:
-        log(f'RESULT code={code} status=ERR_NOMATCH (官网无该年度年报)')
-        print(f'RESULT_JSON {{"code":"{code}","status":"ERR_NOMATCH"}}')
-        return 3
+        log(f'RESULT code={code} status={qstatus}')
+        print(f'RESULT_JSON {{"code":"{code}","status":"{qstatus}"}}')
+        write_manifest(args.workdir, code, qstatus)
+        # NOMATCH 官网确无 -> 退出码0 (这是正常业务结果, 不该让job红)
+        # ERR_QUERY 查询异常 -> 退出码8 (非终态, 需重试)
+        return 0 if qstatus == 'NOMATCH' else 8
 
     fn = make_filename(code, info)
     log(f'文件名: {fn}')
@@ -164,6 +205,7 @@ def main():
     if not ok:
         log(f'RESULT code={code} status=ERR_DL')
         print(f'RESULT_JSON {{"code":"{code}","status":"ERR_DL"}}')
+        write_manifest(args.workdir, code, 'ERR_DL', fn)
         return 4
     log(f'PDF下载完成 {size/1e6:.2f}MB')
 
@@ -173,6 +215,7 @@ def main():
     if not md or not md.strip():
         log(f'RESULT code={code} status=ERR_CONV (MD为空)')
         print(f'RESULT_JSON {{"code":"{code}","status":"ERR_CONV"}}')
+        write_manifest(args.workdir, code, 'ERR_CONV', fn)
         return 5
     md = clean_md(md)
     md_path = os.path.join(args.workdir, fn[:-4] + '.md')
@@ -180,31 +223,30 @@ def main():
         f.write(md)
     log(f'GNN转换+清洗完成 {conv_s:.1f}s, MD {len(md)} 字符 -> {os.path.basename(md_path)}')
 
-    up_status = 'SKIPPED'
-    if not args.no_upload:
+    up_status = 'REPO'
+    if want_drive:
         if not (MD_FID and PDF_FID):
-            # 缺凭证属于配置错误, 必须显式失败 —— 绝不能"没上传"却报 OK
-            log('未配置 MD_FID/PDF_FID, 无法上传')
-            log(f'RESULT code={code} status=ERR_CONFIG')
-            print(f'RESULT_JSON {{"code":"{code}","status":"ERR_CONFIG"}}')
-            return 6
-        t1 = time.time()
-        ok_md, _ = upload_to_quark(md_path, MD_FID, 'text/x-web-markdown')
-        log(f'  MD上传 {"成功" if ok_md else "失败"}')
-        ok_pdf, _ = upload_to_quark(pdf_path, PDF_FID, 'application/pdf')
-        log(f'  PDF上传 {"成功" if ok_pdf else "失败"}')
-        up_status = 'OK' if (ok_md and ok_pdf) else 'ERR_UP'
-        log(f'上传耗时 {time.time()-t1:.1f}s')
-        if not (ok_md and ok_pdf):
-            # 上传失败不是成功, 退出码非0让Actions标记该job失败
-            log(f'RESULT code={code} status=ERR_UP md={"ok" if ok_md else "fail"} '
-                f'pdf={"ok" if ok_pdf else "fail"}')
-            print(f'RESULT_JSON {{"code":"{code}","status":"ERR_UP"}}')
-            return 7
+            log('未配置 MD_FID/PDF_FID, 跳过网盘上传 (产出仍沉淀仓库)')
+            up_status = 'REPO'
+        else:
+            t1 = time.time()
+            ok_md, _ = upload_to_quark(md_path, MD_FID, 'text/x-web-markdown')
+            log(f'  MD上传 {"成功" if ok_md else "失败"}')
+            ok_pdf, _ = upload_to_quark(pdf_path, PDF_FID, 'application/pdf')
+            log(f'  PDF上传 {"成功" if ok_pdf else "失败"}')
+            up_status = 'OK' if (ok_md and ok_pdf) else 'ERR_UP'
+            log(f'上传耗时 {time.time()-t1:.1f}s')
+            if not (ok_md and ok_pdf):
+                log(f'RESULT code={code} status=ERR_UP md={"ok" if ok_md else "fail"} '
+                    f'pdf={"ok" if ok_pdf else "fail"}')
+                print(f'RESULT_JSON {{"code":"{code}","status":"ERR_UP"}}')
+                write_manifest(args.workdir, code, 'ERR_UP', fn)
+                return 7
 
-    log(f'RESULT code={code} status=OK conv={conv_s:.1f}s total={time.time()-t_all:.1f}s upload={up_status}')
+    log(f'RESULT code={code} status=OK conv={conv_s:.1f}s total={time.time()-t_all:.1f}s sink={up_status}')
     print(f'RESULT_JSON {{"code":"{code}","status":"OK","file":"{fn}",'
           f'"conv_s":{conv_s:.1f},"md_chars":{len(md)}}}')
+    write_manifest(args.workdir, code, 'OK', fn, f'conv={conv_s:.1f}s')
     return 0
 
 
