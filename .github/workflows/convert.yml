@@ -8,9 +8,9 @@ on:
         required: true
         default: '5'
       upload:
-        description: '是否上传到网盘 (PDF+MD)'
-        type: boolean
-        default: true
+        description: '是否上传到网盘 (true/false), 留空等同 true'
+        required: false
+        default: 'true'
   push:
     branches: [main]
     paths:
@@ -77,7 +77,7 @@ jobs:
           PDF_FID: ${{ secrets.PDF_FID }}
           DO_UPLOAD: ${{ inputs.upload }}
         run: |
-          if [ "$DO_UPLOAD" = "false" ]; then
+          if [ "$DO_UPLOAD" = "false" ] || [ "$DO_UPLOAD" = "0" ] || [ "$DO_UPLOAD" = "no" ]; then
             python3 convert_one.py "${{ matrix.code }}" --no-upload
           else
             python3 convert_one.py "${{ matrix.code }}"

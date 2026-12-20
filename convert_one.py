@@ -183,15 +183,24 @@ def main():
     up_status = 'SKIPPED'
     if not args.no_upload:
         if not (MD_FID and PDF_FID):
-            log('未配置 MD_FID/PDF_FID, 跳过上传')
-        else:
-            t1 = time.time()
-            ok_md, _ = upload_to_quark(md_path, MD_FID, 'text/x-web-markdown')
-            log(f'  MD上传 {"成功" if ok_md else "失败"}')
-            ok_pdf, _ = upload_to_quark(pdf_path, PDF_FID, 'application/pdf')
-            log(f'  PDF上传 {"成功" if ok_pdf else "失败"}')
-            up_status = 'OK' if (ok_md and ok_pdf) else 'PARTIAL'
-            log(f'上传耗时 {time.time()-t1:.1f}s')
+            # 缺凭证属于配置错误, 必须显式失败 —— 绝不能"没上传"却报 OK
+            log('未配置 MD_FID/PDF_FID, 无法上传')
+            log(f'RESULT code={code} status=ERR_CONFIG')
+            print(f'RESULT_JSON {{"code":"{code}","status":"ERR_CONFIG"}}')
+            return 6
+        t1 = time.time()
+        ok_md, _ = upload_to_quark(md_path, MD_FID, 'text/x-web-markdown')
+        log(f'  MD上传 {"成功" if ok_md else "失败"}')
+        ok_pdf, _ = upload_to_quark(pdf_path, PDF_FID, 'application/pdf')
+        log(f'  PDF上传 {"成功" if ok_pdf else "失败"}')
+        up_status = 'OK' if (ok_md and ok_pdf) else 'ERR_UP'
+        log(f'上传耗时 {time.time()-t1:.1f}s')
+        if not (ok_md and ok_pdf):
+            # 上传失败不是成功, 退出码非0让Actions标记该job失败
+            log(f'RESULT code={code} status=ERR_UP md={"ok" if ok_md else "fail"} '
+                f'pdf={"ok" if ok_pdf else "fail"}')
+            print(f'RESULT_JSON {{"code":"{code}","status":"ERR_UP"}}')
+            return 7
 
     log(f'RESULT code={code} status=OK conv={conv_s:.1f}s total={time.time()-t_all:.1f}s upload={up_status}')
     print(f'RESULT_JSON {{"code":"{code}","status":"OK","file":"{fn}",'
